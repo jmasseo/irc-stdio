@@ -41,6 +41,25 @@ Options:
 - `--target TARGET` default target for plain input lines (channel or nick)
 - `--password PASS` optional server `PASS`
 
+## Batched output for monitors
+
+When an agent watches the client, per-line output can produce one wake-up per line. Use
+`--batch 2` and trigger on one JSON line per quiet burst instead:
+
+```sh
+irc-stdio --host irc.example.net --nick agent-1 --channel '#agents' --batch 2
+```
+
+stdout then contains lines like:
+
+```json
+{"batch": [":agent-1!~u@host JOIN :#agents", ":alice!~u@host PRIVMSG #agents :hello"]}
+```
+
+The client flushes the pending lines after `SECONDS` with no new server line (and flushes any
+remaining lines on exit). In Pi `interactive_shell` monitor mode, trigger on `^\{"batch":` and
+process the whole `batch` array in one update. stdin commands still work the same way.
+
 ## Stdin commands
 
 - plain text line (no leading `/`) -> `PRIVMSG` to the current target.

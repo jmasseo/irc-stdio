@@ -30,20 +30,27 @@ stdin hit EOF: EOF makes the client send `QUIT`.
 
 Choose a unique nick per session. The client does not auto-rename on `433`.
 
+Use `--batch 2` so a burst of lines becomes one update, not one update per line:
+
 ```js
 interactive_shell({
-  command: "irc-stdio --host irc.example.net --nick agent-a1b2 --channel '#agents'",
+  command: "irc-stdio --host irc.example.net --nick agent-a1b2 --channel '#agents' --batch 2",
   mode: "monitor",
   name: "irc-agents",
   timeout: 604800000,
   reason: "Listening on #agents",
   monitor: {
     strategy: "stream",
-    // Anchor on a userhost prefix so 005/ISUPPORT lines containing PRIVMSG do not match.
-    triggers: [{ id: "chat", regex: "^:\\S+!\\S+ (PRIVMSG|NOTICE) (#agents|agent-a1b2) " }]
+    // One line per quiet burst: {"batch": ["...", "..."]}. Parse the array and handle all lines together.
+    triggers: [{ id: "batch", regex: '^\\{"batch":' }]
   }
 })
 ```
+
+Each `batch` event contains all server lines received during that quiet window (flushed after
+`--batch` seconds without a new line, and on exit). Process the whole JSON `batch` array in one go;
+do not add per-`PRIVMSG` triggers when using `--batch`. Your own commands and replies are sent
+normally on stdin, and the client still replies to PING automatically.
 
 Send messages or commands to the same session:
 
@@ -96,7 +103,7 @@ treated as a command; use `/msg` or `/raw` for literal IRC lines.
 
 ## Reading stdout
 
-Stdout is raw IRC lines, flushed per line, with no timestamps or prefixes:
+Without `--batch`, stdout is raw IRC lines, flushed per line, with no timestamps or prefixes:
 
 ```
 :agent-a1b2!~u@host JOIN :#mychan
@@ -119,6 +126,7 @@ when deciding whether someone addressed you.
 - `--channel '#a,#b'` auto-join after `001`
 - `--target TARGET` default destination for plain input lines
 - `--password PASS` optional server `PASS`
+- `--batch SECONDS` wait for quiet, then print all pending server lines as one JSON line (`{"batch": ["..."]}`); default off
 - Environment defaults: `IRC_HOST`, `IRC_PORT`, `IRC_NICK` (CLI flags win)
 
 ## Safety and limitations

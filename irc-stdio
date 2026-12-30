@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tiny line-oriented stdio IRC client (stdlib only). Raw server lines go to stdout; stderr gets diagnostics; stdin sends commands. See irc-stdio.md."""
-import argparse, contextlib, os, signal, socket, ssl, sys, threading, time
+import argparse, contextlib, json, os, signal, socket, ssl, sys, threading, time
 
 QUIT_GRACE = 1.5
 CHANNEL_PREFIXES = "#&+!"
@@ -40,6 +40,7 @@ def parse_args(argv):
     p.add_argument("--channel", default="", help="comma-separated channels to join after 001")
     p.add_argument("--target", default=None, help="default target for plain input lines")
     p.add_argument("--password", default=None, help="optional server PASS")
+    p.add_argument("--batch", type=float, default=0.0, metavar="SECONDS", help="wait for this much quiet, then print all pending server lines as one JSON line (default: off)")
     args = p.parse_args(argv)
     if not args.host: p.error("--host or IRC_HOST is required")
     if args.port is None:
@@ -55,6 +56,7 @@ def parse_args(argv):
     if "\r" in args.realname or "\n" in args.realname: p.error("--realname must not contain newlines")
     args.channel = [c.strip() for c in args.channel.split(",") if c.strip()]
     args.target = args.target.strip() if args.target else None
+    if args.batch < 0: p.error("--batch must be zero or more")
     return args
 
 def open_socket(args):
@@ -82,6 +84,9 @@ class IRCStdio:
         self.send_lock = threading.RLock()
         self.nick = args.nick
         self.joined = []
+        self.batch = args.batch
+        self._pending_lines = []
+        self._batch_last = 0.0
 
     def add_joined(self, channel):
         self.remove_joined(channel)
@@ -168,13 +173,33 @@ class IRCStdio:
             if not line: return self.request_quit("stdin EOF")
             self.handle_input(line.rstrip("\r\n"))
 
-    def process_server_line(self, raw_line):
+    def flush_batch(self, force=False):
+        if self.batch <= 0 or not self._pending_lines:
+            return True
+        if not force and time.monotonic() - self._batch_last < self.batch:
+            return True
+        payload = json.dumps({"batch": self._pending_lines}, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
-            sys.stdout.buffer.write(raw_line + b"\n")
+            sys.stdout.buffer.write(payload)
             sys.stdout.buffer.flush()
         except OSError:
             return False
-        prefix, command, params = parse_irc_line(raw_line.decode("utf-8", "replace"))
+        self._pending_lines = []
+        self._batch_last = 0.0
+        return True
+
+    def process_server_line(self, raw_line):
+        text = raw_line.decode("utf-8", "replace")
+        if self.batch > 0:
+            self._pending_lines.append(text)
+            self._batch_last = time.monotonic()
+        else:
+            try:
+                sys.stdout.buffer.write(raw_line + b"\n")
+                sys.stdout.buffer.flush()
+            except OSError:
+                return False
+        prefix, command, params = parse_irc_line(text)
         if command == "PING":
             self.send_line("PONG :" + params[-1] if params else "PONG")
         elif command == "001":
@@ -206,6 +231,8 @@ class IRCStdio:
             try:
                 data = self.sock.recv(4096)
             except (socket.timeout, TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                if not self.flush_batch():
+                    break
                 continue
             except OSError:
                 break
@@ -218,9 +245,10 @@ class IRCStdio:
                 if not self.process_server_line(raw_line.rstrip(b"\r")):
                     failed = True
                     break
-            if failed:
+            if failed or not self.flush_batch():
                 break
 
+        self.flush_batch(force=True)
         if not self.quit_sent: self.request_quit(self.pending_reason)
         with self.send_lock, contextlib.suppress(OSError):
             self.sock_closed = True
