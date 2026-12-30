@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Tiny line-oriented stdio IRC client (stdlib only). Raw server lines go to stdout; stderr gets diagnostics; stdin sends commands. See irc-stdio.md."""
+import argparse, contextlib, os, signal, socket, ssl, sys, threading, time
+
+QUIT_GRACE = 1.5
+CHANNEL_PREFIXES = "#&+!"
+
+def eprint(message):
+    print("irc-stdio: " + message, file=sys.stderr, flush=True)
+
+def is_channel(name):
+    return bool(name) and name[0] in CHANNEL_PREFIXES
+
+def parse_irc_line(line):
+    """Return (prefix, COMMAND, params) with any trailing param last."""
+    prefix, rest = "", line
+    if rest.startswith(":"):
+        prefix, _, rest = rest[1:].partition(" ")
+    idx = rest.find(" :")
+    trailing = None
+    if idx >= 0:
+        trailing, rest = rest[idx + 2:], rest[:idx]
+    parts = rest.split()
+    if not parts:
+        return prefix, "", []
+    params = parts[1:] + ([trailing] if trailing is not None else [])
+    return prefix, parts[0].upper(), params
+
+def parse_args(argv):
+    env_host = os.environ.get("IRC_HOST")
+    env_port, env_nick = os.environ.get("IRC_PORT"), os.environ.get("IRC_NICK")
+    p = argparse.ArgumentParser(description="Tiny stdio IRC client: raw IRC lines on stdout, commands on stdin.")
+    p.add_argument("--host", default=env_host, help="IRC server hostname (or IRC_HOST; required)")
+    p.add_argument("--port", type=int, default=None, help="IRC port (default: IRC_PORT, else 6667, or 6697 with --tls)")
+    p.add_argument("--tls", action="store_true", help="connect using TLS")
+    p.add_argument("--insecure", action="store_true", help="with --tls, skip certificate verification")
+    p.add_argument("--nick", default=env_nick or ("irc-" + os.urandom(3).hex()), help="nickname (default: IRC_NICK or random irc-xxxxxx)")
+    p.add_argument("--user", default=None, help="USER name (default: nick)")
+    p.add_argument("--realname", default=None, help="realname (default: nick)")
+    p.add_argument("--channel", default="", help="comma-separated channels to join after 001")
+    p.add_argument("--target", default=None, help="default target for plain input lines")
+    p.add_argument("--password", default=None, help="optional server PASS")
+    args = p.parse_args(argv)
+    if not args.host: p.error("--host or IRC_HOST is required")
+    if args.port is None:
+        try:
+            args.port = int(env_port) if env_port else (6697 if args.tls else 6667)
+        except ValueError:
+            p.error("IRC_PORT must be an integer")
+    if not 1 <= args.port <= 65535: p.error("--port must be between 1 and 65535")
+    if not args.nick or any(c.isspace() for c in args.nick): p.error("--nick must be non-empty and contain no whitespace")
+    args.user = args.nick if args.user is None else args.user
+    if not args.user or any(c.isspace() for c in args.user): p.error("--user must be non-empty and contain no whitespace")
+    args.realname = args.nick if args.realname is None else args.realname
+    if "\r" in args.realname or "\n" in args.realname: p.error("--realname must not contain newlines")
+    args.channel = [c.strip() for c in args.channel.split(",") if c.strip()]
+    args.target = args.target.strip() if args.target else None
+    return args
+
+def open_socket(args):
+    sock = socket.create_connection((args.host, args.port), timeout=10)
+    if not args.tls:
+        return sock
+    ctx = ssl.create_default_context()
+    if args.insecure:
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    try:
+        return ctx.wrap_socket(sock, server_hostname=args.host)
+    except Exception:
+        sock.close()
+        raise
+
+class IRCStdio:
+    def __init__(self, args, sock):
+        self.args = args
+        self.sock = sock
+        self.sock_closed = False
+        self.quit_sent = False
+        self.quit_deadline = 0.0
+        self.stop_event = threading.Event()
+        self.pending_reason = "Client exiting"
+        self.send_lock = threading.RLock()
+        self.nick = args.nick
+        self.joined = []
+
+    def add_joined(self, channel):
+        self.remove_joined(channel)
+        self.joined.append(channel)
+
+    def remove_joined(self, channel):
+        self.joined = [c for c in self.joined if c.lower() != channel.lower()]
+
+    def current_target(self):
+        return self.joined[-1] if self.joined else self.args.target
+
+    def send_line(self, line):
+        data = line.replace("\r", " ").replace("\n", " ").encode("utf-8", "replace") + b"\r\n"
+        with self.send_lock:
+            if self.sock_closed:
+                return False
+            try:
+                self.sock.sendall(data)
+                return True
+            except OSError as exc:
+                eprint("send failed: %s" % exc)
+                return False
+
+    def request_quit(self, reason):
+        with self.send_lock:
+            if not self.quit_sent:
+                self.quit_sent = True
+                reason = " ".join(str(reason).split())
+                self.send_line("QUIT :" + reason if reason else "QUIT")
+            if self.quit_deadline == 0.0:
+                self.quit_deadline = time.monotonic() + QUIT_GRACE
+            self.stop_event.set()
+
+    def handle_input(self, line):
+        line = line.strip()
+        if not line:
+            return
+        if not line.startswith("/"):
+            target = self.current_target()
+            if not target: return eprint("no target: use /join, /msg, or --target")
+            self.send_line("PRIVMSG %s :%s" % (target, line))
+            return
+        cmd, _, rest = line[1:].partition(" ")
+        cmd, rest = cmd.lower(), rest.strip()
+
+        if cmd == "join":
+            tokens = rest.split()
+            if not tokens: return eprint("usage: /join #chan [key]")
+            self.send_line("JOIN " + " ".join(tokens[:2]))
+            self.add_joined(tokens[0])
+        elif cmd == "part":
+            first, _, tail = rest.partition(" ")
+            channel, reason = (first, tail.strip()) if is_channel(first) else (self.current_target(), rest)
+            if not is_channel(channel): return eprint("usage: /part [#chan] [reason]")
+            self.send_line("PART %s%s" % (channel, " :" + reason if reason else ""))
+            self.remove_joined(channel)
+        elif cmd == "msg":
+            target, _, text = rest.partition(" ")
+            text = text.strip()
+            if not target or not text: return eprint("usage: /msg <target> <text>")
+            self.send_line("PRIVMSG %s :%s" % (target, text))
+        elif cmd == "me":
+            target = self.current_target()
+            if not rest: return eprint("usage: /me <text>")
+            if not target: return eprint("no target for /me: use /join, /msg, or --target")
+            self.send_line("PRIVMSG %s :\x01ACTION %s\x01" % (target, rest))
+        elif cmd == "nick":
+            if not rest or len(rest.split()) != 1: return eprint("usage: /nick <new-nick>")
+            self.send_line("NICK " + rest)
+        elif cmd == "quit":
+            self.request_quit(rest or "Client exiting")
+        elif cmd == "raw":
+            if not rest: return eprint("usage: /raw <IRC line>")
+            self.send_line(rest)
+        else:
+            eprint("unknown command: /%s" % cmd)
+
+    def stdin_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                line = sys.stdin.readline()
+            except (ValueError, OSError):
+                line = ""
+            if not line: return self.request_quit("stdin EOF")
+            self.handle_input(line.rstrip("\r\n"))
+
+    def process_server_line(self, raw_line):
+        try:
+            sys.stdout.buffer.write(raw_line + b"\n")
+            sys.stdout.buffer.flush()
+        except OSError:
+            return False
+        prefix, command, params = parse_irc_line(raw_line.decode("utf-8", "replace"))
+        if command == "PING":
+            self.send_line("PONG :" + params[-1] if params else "PONG")
+        elif command == "001":
+            self.nick = params[0] if params else self.nick
+            for channel in self.args.channel:
+                self.send_line("JOIN " + channel)
+                self.add_joined(channel)
+        elif command in ("JOIN", "PART", "NICK") and params:
+            sender = prefix.split("!", 1)[0]
+            if sender.lower() == self.nick.lower():
+                if command == "JOIN": self.add_joined(params[0])
+                elif command == "PART": self.remove_joined(params[0])
+                else: self.nick = params[0]
+        return True
+
+    def run(self):
+        self.sock.settimeout(0.25)
+        if self.args.password:
+            self.send_line("PASS " + self.args.password)
+        self.send_line("NICK " + self.nick)
+        self.send_line("USER %s 0 * :%s" % (self.args.user, self.args.realname))
+        threading.Thread(target=self.stdin_loop, daemon=True).start()
+
+        buf = b""
+        while True:
+            if self.stop_event.is_set():
+                if not self.quit_sent: self.request_quit(self.pending_reason)
+                if time.monotonic() >= self.quit_deadline: break
+            try:
+                data = self.sock.recv(4096)
+            except (socket.timeout, TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            failed = False
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                if not self.process_server_line(raw_line.rstrip(b"\r")):
+                    failed = True
+                    break
+            if failed:
+                break
+
+        if not self.quit_sent: self.request_quit(self.pending_reason)
+        with self.send_lock, contextlib.suppress(OSError):
+            self.sock_closed = True
+            self.sock.close()
+        return 0
+
+def main():
+    args = parse_args(sys.argv[1:])
+    try:
+        sock = open_socket(args)
+    except (OSError, ssl.SSLError) as exc:
+        eprint("connect to %s:%d failed: %s" % (args.host, args.port, exc))
+        return 1
+    client = IRCStdio(args, sock)
+
+    def handle_signal(signum, _frame):
+        client.pending_reason = signal.Signals(signum).name
+        client.stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, handle_signal)
+    return client.run()
+
+if __name__ == "__main__":
+    sys.exit(main())
