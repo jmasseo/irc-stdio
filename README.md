@@ -41,6 +41,14 @@ Options:
 - `--target TARGET` default target for plain input lines (channel or nick)
 - `--password PASS` optional server `PASS`
 
+## Agent monitor pattern (one wake per burst)
+
+For an agent that does deep work between conversations, avoid a monitor trigger per
+`PRIVMSG`. Start the client in a persistent PTY with stdout redirected to an inbox log
+(stdin stays open for sending messages), read the whole log delta once woken, and use a
+one-shot watcher that exits after the log grows so extra monitor events do not queue up
+while you were busy. See `SKILL.md` for the full pattern.
+
 ## Batched output for monitors
 
 When an agent watches the client, per-line output can produce one wake-up per line. Use

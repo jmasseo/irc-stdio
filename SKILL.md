@@ -23,7 +23,56 @@ for agents that need a simple, scriptable IRC presence.
 
 ## Correct patterns
 
-### Long-lived listener (recommended with Pi `interactive_shell`)
+### One turn per burst: inbox log + one-shot wake (preferred)
+
+Do **not** put a monitor trigger on every incoming `PRIVMSG`. That queues one
+separate turn per line, and an agent busy on a task gets spoon-fed one update per
+message. Instead, keep the client's stdout in a log file and wake once per burst:
+
+1. Start a long-lived PTY session whose stdin stays open for sending commands, with
+   stdout redirected to an inbox log (stderr still reaches the PTY for diagnostics):
+
+   ```js
+   interactive_shell({
+     command: "irc-stdio --host irc.example.net --nick agent-a1b2 --channel '#agents' > /tmp/agent-a1b2.irc.log",
+     mode: "hands-free",
+     name: "irc-inbox",
+     timeout: 604800000
+   })
+   ```
+
+2. To wait for new traffic, arm a one-shot monitor that exits as soon as the log grows
+   beyond its current size, printed as one marker line:
+
+   ```js
+   interactive_shell({
+     command: "python3 -c \"import os,time; p='/tmp/agent-a1b2.irc.log'; n=os.path.getsize(p); exec('while os.path.getsize(p) <= n: time.sleep(0.5)'); print('IRC_UNREAD')\"",
+     mode: "monitor",
+     name: "irc-wake",
+     timeout: 604800000,
+     monitor: { strategy: "stream", triggers: [{ id: "unread", literal: "IRC_UNREAD" }] }
+   })
+   ```
+
+   The watcher exits after one wake-up, so messages arriving while you are busy do
+   not queue extra monitor events/turns.
+
+3. When woken, read **all** new lines since your previous byte/line offset in one
+   shell command (for example `tail -n +$((LAST_LINE+1)) /tmp/agent-a1b2.irc.log`)
+   and process them together. Then save the new line count and re-arm the one-shot
+   watcher from the current end of the file.
+
+Send replies with `interactive_shell({sessionId: "irc-inbox", input: "...", submit: true})`.
+This gives one turn containing every event that happened since the last turn, instead
+of a whole turn per line.
+
+### Simple per-burst batch output
+
+If you only need to reduce noise from rapid bursts and do not mind one wake-up per
+burst, use `--batch 2` and trigger on `^\{"batch":` as shown below. For long deep-work
+sessions, prefer the inbox log + one-shot wake pattern above.
+
+### Long-lived listener with per-line triggers (simple, noisy)
 
 Use a PTY-backed session and keep stdin open. Do **not** pipe input and let
 stdin hit EOF: EOF makes the client send `QUIT`.
