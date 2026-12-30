@@ -3,10 +3,40 @@
 import argparse, contextlib, json, os, signal, socket, ssl, sys, threading, time
 
 QUIT_GRACE = 1.5
+MAX_LINE_BYTES = 512  # including CRLF
+MAX_PAYLOAD_BYTES = MAX_LINE_BYTES - 2
 CHANNEL_PREFIXES = "#&+!"
 
 def eprint(message):
     print("irc-stdio: " + message, file=sys.stderr, flush=True)
+
+def split_text(text, max_bytes):
+    """Split text into chunks whose UTF-8 encodings are at most max_bytes, preferring spaces."""
+    text = text.replace("\r", " ").replace("\n", " ")
+    if not text:
+        return [""]
+    chunks = []
+    remaining = text
+    while remaining:
+        if len(remaining.encode("utf-8")) <= max_bytes:
+            chunks.append(remaining)
+            break
+        total = 0
+        cut = 0
+        for ch in remaining:
+            size = len(ch.encode("utf-8"))
+            if total + size > max_bytes:
+                break
+            total += size
+            cut += 1
+        if cut == 0:
+            cut = 1  # a single character can exceed a tiny limit; still make progress
+        space = remaining.rfind(" ", 0, cut)
+        if space > 0:
+            cut = space + 1
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:]
+    return chunks
 
 def is_channel(name):
     return bool(name) and name[0] in CHANNEL_PREFIXES
@@ -110,6 +140,19 @@ class IRCStdio:
                 eprint("send failed: %s" % exc)
                 return False
 
+    def send_text(self, target, text, wrap=("", "")):
+        """Send text as one or more PRIVMSGs that each fit IRC's 512-byte line limit."""
+        start, end = wrap
+        prefix = "PRIVMSG %s :%s" % (target, start)
+        budget = MAX_PAYLOAD_BYTES - len(prefix.encode("utf-8")) - len(end.encode("utf-8"))
+        if budget <= 0:
+            eprint("target too long for a message")
+            return False
+        ok = True
+        for chunk in split_text(text, budget):
+            ok = self.send_line(prefix + chunk + end) and ok
+        return ok
+
     def request_quit(self, reason):
         with self.send_lock:
             if not self.quit_sent:
@@ -127,7 +170,7 @@ class IRCStdio:
         if not line.startswith("/"):
             target = self.current_target()
             if not target: return eprint("no target: use /join, /msg, or --target")
-            self.send_line("PRIVMSG %s :%s" % (target, line))
+            self.send_text(target, line)
             return
         cmd, _, rest = line[1:].partition(" ")
         cmd, rest = cmd.lower(), rest.strip()
@@ -147,12 +190,12 @@ class IRCStdio:
             target, _, text = rest.partition(" ")
             text = text.strip()
             if not target or not text: return eprint("usage: /msg <target> <text>")
-            self.send_line("PRIVMSG %s :%s" % (target, text))
+            self.send_text(target, text)
         elif cmd == "me":
             target = self.current_target()
             if not rest: return eprint("usage: /me <text>")
             if not target: return eprint("no target for /me: use /join, /msg, or --target")
-            self.send_line("PRIVMSG %s :\x01ACTION %s\x01" % (target, rest))
+            self.send_text(target, rest, wrap=("\x01ACTION ", "\x01"))
         elif cmd == "nick":
             if not rest or len(rest.split()) != 1: return eprint("usage: /nick <new-nick>")
             self.send_line("NICK " + rest)

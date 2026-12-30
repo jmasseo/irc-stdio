@@ -81,6 +81,8 @@ process the whole `batch` array in one update. stdin commands still work the sam
 - `/raw <IRC line>` (sent verbatim; CR/LF are stripped)
 - unknown `/...` prints an error to stderr and is not sent.
 
+Long plain-text, `/msg`, and `/me` messages are split automatically into multiple `PRIVMSG` lines so each outgoing IRC line fits the 512-byte limit (UTF-8 safe, preferring word boundaries). Each `/me` chunk is wrapped as its own `ACTION`.
+
 On stdin EOF, `SIGINT`, or `SIGTERM`, the client sends `QUIT` (if not already
 sent), closes the socket, and exits. Server `PING` is answered automatically
 with `PONG`.

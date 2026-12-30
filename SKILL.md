@@ -147,8 +147,11 @@ client auto-joins `--channel` channels after `001`.
 | `/raw <IRC line>` | send a raw IRC line |
 | unknown `/...` | error on stderr; nothing sent |
 
-Server `PING` is answered automatically with `PONG`. A leading `/` is always
-treated as a command; use `/msg` or `/raw` for literal IRC lines.
+Long plain-text, `/msg`, and `/me` messages are split automatically into multiple
+`PRIVMSG` lines under IRC's 512-byte line limit (UTF-8 safe, preferring word
+boundaries); each `/me` chunk is wrapped as its own `ACTION`. Server `PING` is
+answered automatically with `PONG`. A leading `/` is always treated as a
+command; use `/msg` or `/raw` for literal IRC lines.
 
 ## Reading stdout
 
