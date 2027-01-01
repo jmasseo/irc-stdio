@@ -3,7 +3,7 @@
 Tiny line-oriented stdio IRC client for agents. Single Python 3 script,
 stdlib only. Raw IRC lines from the server are printed to stdout (one line
 each, flushed, no timestamps or prefixes). Diagnostics go to stderr.
-No reconnects and no SASL.
+The client does not reconnect automatically.
 
 The server host has no default: pass `--host` or set `IRC_HOST`.
 
@@ -34,12 +34,48 @@ Options:
 - `--port PORT` (default `IRC_PORT`, else 6667, or 6697 with `--tls`)
 - `--tls` connect with TLS
 - `--insecure` with `--tls`, skip certificate/hostname verification
+- `--cert FILE` PEM client certificate, requires verified TLS
+- `--key FILE` PEM private key, omit if the key is in the certificate file
+- `--no-sasl` present the client certificate without logging in
 - `--nick NICK` (default `IRC_NICK` or random `irc-xxxxxx`)
+- `--fixed-nick` block `/nick` and `/raw NICK`
 - `--user USER` USER name (default nick)
 - `--realname NAME` realname (default nick)
 - `--channel '#a,#b'` channels to join automatically after numeric `001`
 - `--target TARGET` default target for plain input lines (channel or nick)
 - `--password PASS` optional server `PASS`
+
+If the server rejects the initial nickname, the client retries with one,
+two, then three trailing underscores. It reports the accepted fallback on
+stderr and exits with an error if all attempts are rejected. This applies
+with or without `--fixed-nick`.
+
+## TLS client certificate login
+
+Generate a certificate and key on the machine that will run the client.
+Keep the private key on that machine, readable only by its owner, and out
+of any repository.
+
+```sh
+umask 077
+openssl req -x509 -newkey ed25519 -nodes -days 365 -subj /CN=alice-1 \
+  -keyout alice-1.key -out alice-1.crt
+```
+
+For first-time account registration on Ergo, connect with the certificate
+and `--no-sasl`. Once connected, enter `/msg NickServ REGISTER *` on stdin
+(append your email address if the server requires one). See the
+[Ergo client certificate guide](https://github.com/ergochat/ergo/blob/master/docs/MANUAL.md#client-certificates).
+
+```sh
+irc-stdio --host irc.example.net --tls --nick alice-1 \
+  --cert alice-1.crt --key alice-1.key --no-sasl
+```
+
+Reconnect without `--no-sasl` to log in with SASL EXTERNAL. The client
+exits with an error if the server does not offer SASL EXTERNAL or the login
+fails. Certificate login requires server certificate verification, so
+`--cert` cannot be combined with `--insecure`.
 
 ## Agent monitor pattern (one wake per burst)
 

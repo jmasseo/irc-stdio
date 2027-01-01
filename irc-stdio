@@ -3,6 +3,8 @@
 import argparse, contextlib, json, os, signal, socket, ssl, sys, threading, time
 
 QUIT_GRACE = 1.5
+SASL_TIMEOUT = 30
+MAX_NICK_RETRIES = 3
 MAX_LINE_BYTES = 512  # including CRLF
 MAX_PAYLOAD_BYTES = MAX_LINE_BYTES - 2
 CHANNEL_PREFIXES = "#&+!"
@@ -43,7 +45,10 @@ def is_channel(name):
 
 def parse_irc_line(line):
     """Return (prefix, COMMAND, params) with any trailing param last."""
-    prefix, rest = "", line
+    prefix, rest = "", line.lstrip()
+    if rest.startswith("@"):
+        _, _, rest = rest.partition(" ")
+        rest = rest.lstrip()
     if rest.startswith(":"):
         prefix, _, rest = rest[1:].partition(" ")
     idx = rest.find(" :")
@@ -64,7 +69,11 @@ def parse_args(argv):
     p.add_argument("--port", type=int, default=None, help="IRC port (default: IRC_PORT, else 6667, or 6697 with --tls)")
     p.add_argument("--tls", action="store_true", help="connect using TLS")
     p.add_argument("--insecure", action="store_true", help="with --tls, skip certificate verification")
+    p.add_argument("--cert", metavar="FILE", help="PEM client certificate for TLS and SASL EXTERNAL")
+    p.add_argument("--key", metavar="FILE", help="PEM private key if separate from --cert")
+    p.add_argument("--no-sasl", action="store_true", help="present the client certificate without SASL login")
     p.add_argument("--nick", default=env_nick or ("irc-" + os.urandom(3).hex()), help="nickname (default: IRC_NICK or random irc-xxxxxx)")
+    p.add_argument("--fixed-nick", action="store_true", help="block nickname changes from stdin")
     p.add_argument("--user", default=None, help="USER name (default: nick)")
     p.add_argument("--realname", default=None, help="realname (default: nick)")
     p.add_argument("--channel", default="", help="comma-separated channels to join after 001")
@@ -73,6 +82,9 @@ def parse_args(argv):
     p.add_argument("--batch", type=float, default=0.0, metavar="SECONDS", help="wait for this much quiet, then print all pending server lines as one JSON line (default: off)")
     args = p.parse_args(argv)
     if not args.host: p.error("--host or IRC_HOST is required")
+    if args.key is not None and args.cert is None: p.error("--key requires --cert")
+    if args.cert is not None and not args.tls: p.error("--cert requires --tls")
+    if args.cert is not None and args.insecure: p.error("--cert cannot be used with --insecure")
     if args.port is None:
         try:
             args.port = int(env_port) if env_port else (6697 if args.tls else 6667)
@@ -90,12 +102,14 @@ def parse_args(argv):
     return args
 
 def open_socket(args):
-    sock = socket.create_connection((args.host, args.port), timeout=10)
     if not args.tls:
-        return sock
+        return socket.create_connection((args.host, args.port), timeout=10)
     ctx = ssl.create_default_context()
     if args.insecure:
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    if args.cert is not None:
+        ctx.load_cert_chain(args.cert, args.key)
+    sock = socket.create_connection((args.host, args.port), timeout=10)
     try:
         return ctx.wrap_socket(sock, server_hostname=args.host)
     except Exception:
@@ -113,6 +127,11 @@ class IRCStdio:
         self.pending_reason = "Client exiting"
         self.send_lock = threading.RLock()
         self.nick = args.nick
+        self.registered = False
+        self.nick_retries = 0
+        self.exit_status = 0
+        self.sasl_phase = "LS" if args.cert is not None and not args.no_sasl else None
+        self.external_offered = False
         self.joined = []
         self.batch = args.batch
         self._pending_lines = []
@@ -197,12 +216,16 @@ class IRCStdio:
             if not target: return eprint("no target for /me: use /join, /msg, or --target")
             self.send_text(target, rest, wrap=("\x01ACTION ", "\x01"))
         elif cmd == "nick":
+            if self.args.fixed_nick: return eprint("--fixed-nick blocks /nick")
             if not rest or len(rest.split()) != 1: return eprint("usage: /nick <new-nick>")
             self.send_line("NICK " + rest)
         elif cmd == "quit":
             self.request_quit(rest or "Client exiting")
         elif cmd == "raw":
             if not rest: return eprint("usage: /raw <IRC line>")
+            if self.args.fixed_nick:
+                _, raw_command, _ = parse_irc_line(rest.replace("\r", " ").replace("\n", " "))
+                if raw_command == "NICK": return eprint("--fixed-nick blocks /raw NICK")
             self.send_line(rest)
         else:
             eprint("unknown command: /%s" % cmd)
@@ -231,6 +254,47 @@ class IRCStdio:
         self._batch_last = 0.0
         return True
 
+    def registration_failed(self, message):
+        eprint(message)
+        self.exit_status = 1
+        return False
+
+    def sasl_send(self, line, next_phase):
+        if not self.send_line(line):
+            return self.registration_failed("SASL EXTERNAL negotiation could not continue")
+        self.sasl_phase = next_phase
+        return True
+
+    def process_sasl(self, command, params):
+        if command == "CAP" and len(params) >= 3:
+            subcommand = params[1].upper()
+            capabilities = params[-1].lower().split()
+            if self.sasl_phase == "LS" and subcommand == "LS":
+                for cap in capabilities:
+                    name, _, mechanisms = cap.partition("=")
+                    if name == "sasl" and "external" in mechanisms.split(","):
+                        self.external_offered = True
+                if len(params) >= 4 and params[2] == "*":
+                    return True
+                if not self.external_offered:
+                    return self.registration_failed("server does not offer SASL EXTERNAL")
+                return self.sasl_send("CAP REQ :sasl", "ACK")
+            if self.sasl_phase == "ACK" and subcommand in ("ACK", "NAK"):
+                if subcommand == "ACK" and "sasl" in capabilities:
+                    return self.sasl_send("AUTHENTICATE EXTERNAL", "challenge")
+                return self.registration_failed("server did not enable SASL")
+        elif command == "AUTHENTICATE":
+            if self.sasl_phase == "challenge" and params == ["+"]:
+                return self.sasl_send("AUTHENTICATE +", "result")
+            return self.registration_failed("unexpected SASL EXTERNAL challenge")
+        elif command == "903" and self.sasl_phase == "result":
+            return self.sasl_send("CAP END", "welcome")
+        elif command in ("904", "905", "906", "907", "908"):
+            return self.registration_failed("SASL EXTERNAL authentication failed (%s)" % command)
+        elif command == "421" and len(params) >= 2 and params[1].upper() in ("CAP", "AUTHENTICATE"):
+            return self.registration_failed("server does not support SASL EXTERNAL")
+        return True
+
     def process_server_line(self, raw_line):
         text = raw_line.decode("utf-8", "replace")
         if self.batch > 0:
@@ -243,13 +307,32 @@ class IRCStdio:
             except OSError:
                 return False
         prefix, command, params = parse_irc_line(text)
+        if self.sasl_phase and self.sasl_phase != "welcome":
+            if not self.process_sasl(command, params):
+                return False
         if command == "PING":
             self.send_line("PONG :" + params[-1] if params else "PONG")
         elif command == "001":
+            if self.sasl_phase and self.sasl_phase != "welcome":
+                return self.registration_failed("server completed registration before SASL EXTERNAL succeeded")
             self.nick = params[0] if params else self.nick
+            self.registered = True
+            if self.nick_retries:
+                eprint("registered with nickname %s" % self.nick)
             for channel in self.args.channel:
                 self.send_line("JOIN " + channel)
                 self.add_joined(channel)
+            if self.sasl_phase == "welcome":
+                self.sasl_phase = None
+                threading.Thread(target=self.stdin_loop, daemon=True).start()
+        elif command in ("432", "433") and not self.registered:
+            if self.nick_retries >= MAX_NICK_RETRIES:
+                return self.registration_failed("server rejected nickname %s after %d retries" % (self.nick, self.nick_retries))
+            self.nick_retries += 1
+            self.nick = self.args.nick + "_" * self.nick_retries
+            eprint("server rejected nickname (%s), trying %s" % (command, self.nick))
+            if not self.send_line("NICK " + self.nick):
+                return self.registration_failed("could not retry nickname %s" % self.nick)
         elif command in ("JOIN", "PART", "NICK") and params:
             sender = prefix.split("!", 1)[0]
             if sender.lower() == self.nick.lower():
@@ -262,15 +345,22 @@ class IRCStdio:
         self.sock.settimeout(0.25)
         if self.args.password:
             self.send_line("PASS " + self.args.password)
+        if self.sasl_phase:
+            self.sasl_send("CAP LS 302", "LS")
+        sasl_deadline = time.monotonic() + SASL_TIMEOUT
         self.send_line("NICK " + self.nick)
         self.send_line("USER %s 0 * :%s" % (self.args.user, self.args.realname))
-        threading.Thread(target=self.stdin_loop, daemon=True).start()
+        if not self.sasl_phase:
+            threading.Thread(target=self.stdin_loop, daemon=True).start()
 
         buf = b""
-        while True:
+        while not self.exit_status:
             if self.stop_event.is_set():
                 if not self.quit_sent: self.request_quit(self.pending_reason)
                 if time.monotonic() >= self.quit_deadline: break
+            elif self.sasl_phase and time.monotonic() >= sasl_deadline:
+                self.registration_failed("timed out during SASL EXTERNAL registration")
+                break
             try:
                 data = self.sock.recv(4096)
             except (socket.timeout, TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
@@ -291,12 +381,14 @@ class IRCStdio:
             if failed or not self.flush_batch():
                 break
 
+        if self.sasl_phase and not self.exit_status and not self.stop_event.is_set():
+            self.registration_failed("connection ended during SASL EXTERNAL registration")
         self.flush_batch(force=True)
         if not self.quit_sent: self.request_quit(self.pending_reason)
         with self.send_lock, contextlib.suppress(OSError):
             self.sock_closed = True
             self.sock.close()
-        return 0
+        return self.exit_status
 
 def main():
     args = parse_args(sys.argv[1:])
